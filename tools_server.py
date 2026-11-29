@@ -1065,89 +1065,56 @@ def _create_ips(orig: bytes, mod: bytes) -> bytes:
 
 
 def _create_bps(orig: bytes, mod: bytes) -> bytes:
-    """BPS 패치 생성 (간소화)"""
-    # BPS 헤더
-    result = bytearray(b"BPS1")
-    # 원본/수정본 크기 (가변 길이 인코딩)
-    result.extend(_bps_encode_num(len(orig)))
-    result.extend(_bps_encode_num(len(mod)))
-    # 메타데이터 길이
-    result.extend(_bps_encode_num(0))
+    """BPS 패치 생성 — 공식 규격(beat·Flips·RomPatcher.js가 읽는 형식).
 
-    # 단순 diff: SourceRead + TargetRead + TargetCopy
-    max_len = max(len(orig), len(mod))
-    out_offset = 0
-    orig_offset = 0
-
-    while out_offset < len(mod) and orig_offset < max_len:
-        # 같은 구간 건너뛰기
-        same_count = 0
-        while (orig_offset + same_count < len(orig) and
-               out_offset + same_count < len(mod) and
-               orig[orig_offset + same_count] == mod[out_offset + same_count]):
-            same_count += 1
-            if same_count >= 8192:
-                break
-
-        if same_count >= 1:
-            # SourceRead
-            result.append(0)  # SourceRead
-            result.extend(_bps_encode_num(same_count))
-            orig_offset += same_count
-            out_offset += same_count
-
-        # 다른 구간
-        diff_count = 0
-        while (orig_offset + diff_count < len(orig) and
-               out_offset + diff_count < len(mod) and
-               orig[orig_offset + diff_count] != mod[out_offset + diff_count]):
-            diff_count += 1
-            if diff_count >= 8192:
-                break
-
-        if diff_count > 0:
-            # SourceCopy (소스에서 읽은 후 XOR)
-            result.append(1)  # SourceCopy
-            result.extend(_bps_encode_num(diff_count))
-            for j in range(diff_count):
-                if orig_offset + j < len(orig) and out_offset + j < len(mod):
-                    result.append(orig[orig_offset + j] ^ mod[out_offset + j])
-            orig_offset += diff_count
-            out_offset += diff_count
-
-        # 수정본만 있는 구간 (TargetRead)
-        if out_offset >= len(mod):
-            break
-        if orig_offset >= len(orig):
-            target_only = len(mod) - out_offset
-            if target_only > 0:
-                result.append(2)  # TargetRead
-                result.extend(_bps_encode_num(target_only))
-                result.extend(mod[out_offset:out_offset + target_only])
-                out_offset += target_only
-            break
-
-    # 체크섬 (CRC32)
-    crc_orig = zlib.crc32(orig) & 0xFFFFFFFF
-    crc_mod = zlib.crc32(mod) & 0xFFFFFFFF
-    crc_patch = zlib.crc32(result) & 0xFFFFFFFF
-    result.extend(struct.pack("<III", crc_orig, crc_mod, crc_patch))
-
-    return bytes(result)
+    같은 위치의 바이트가 같은 구간은 SourceRead, 다른 구간과 원본 밖 구간은
+    TargetRead로 쓴다. 이동한 블록을 찾는 SourceCopy/TargetCopy는 만들지 않으므로
+    크기 최적은 아니지만, 어떤 표준 적용기로도 같은 결과가 나온다.
+    """
+    out = bytearray(b"BPS1")
+    out += _bps_encode_num(len(orig))
+    out += _bps_encode_num(len(mod))
+    out += _bps_encode_num(0)  # 메타데이터 없음
+    i, n, common = 0, len(mod), min(len(orig), len(mod))
+    while i < n:
+        j = i
+        while j < common and orig[j] == mod[j]:
+            j += 1
+        if j > i:
+            out += _bps_encode_num(((j - i - 1) << 2) | 0)  # SourceRead
+            i = j
+            continue
+        # 다른 바이트 구간. 같은 바이트가 4개 미만으로 끼어 있으면 명령을 나누는
+        # 비용이 더 크므로 리터럴에 포함한다.
+        while j < n:
+            if j < common and orig[j] == mod[j]:
+                k = j
+                while k < common and k - j < 4 and orig[k] == mod[k]:
+                    k += 1
+                if k - j >= 4:
+                    break
+                j = k
+            else:
+                j += 1
+        out += _bps_encode_num(((j - i - 1) << 2) | 1)  # TargetRead
+        out += mod[i:j]
+        i = j
+    out += struct.pack("<II", zlib.crc32(orig) & 0xFFFFFFFF, zlib.crc32(mod) & 0xFFFFFFFF)
+    out += struct.pack("<I", zlib.crc32(bytes(out)) & 0xFFFFFFFF)
+    return bytes(out)
 
 
 def _bps_encode_num(n: int) -> bytes:
-    """BPS 가변 길이 정수 인코딩"""
-    result = bytearray()
+    """BPS 가변 길이 정수 — 마지막 바이트에 0x80, 이어지는 바이트마다 1을 뺀다."""
+    out = bytearray()
     while True:
-        b = n & 0x7F
+        x = n & 0x7F
         n >>= 7
-        if n:
-            result.append(b | 0x80)
-        else:
-            result.append(b)
-            break
-    return bytes(result)
+        if n == 0:
+            out.append(0x80 | x)
+            return bytes(out)
+        out.append(x)
+        n -= 1
 
 
 @mcp.tool()
@@ -1166,7 +1133,10 @@ def apply_patch(original_path: str, patch_path: str, output_name: str = "") -> s
     name_p = Path(name)
 
     if magic[:4] == b"BPS1":
-        mod = _apply_bps(orig, patch_data)
+        try:
+            mod = _apply_bps(orig, patch_data)
+        except ValueError as e:
+            return json.dumps({"error": f"BPS 적용 거부: {e}"}, ensure_ascii=False)
     elif magic == b"PATCH":
         mod = _apply_ips(orig, patch_data)
     else:
@@ -1195,50 +1165,69 @@ def apply_patch(original_path: str, patch_path: str, output_name: str = "") -> s
         "saved": str(out_path),
         "original_size": len(orig),
         "patched_size": len(mod),
-        "format": "BPS" if magic == b"BPS1" else "IPS" if magic == b"PATCH" else "xdelta",
+        "format": "BPS" if magic[:4] == b"BPS1" else "IPS" if magic == b"PATCH" else "xdelta",
         "success": True,
     }, ensure_ascii=False, indent=2)
 
 
 def _apply_bps(orig: bytes, patch: bytes) -> bytes:
-    """BPS 패치 적용 (간소화)"""
+    """BPS 패치 적용 — 공식 규격의 네 명령과 CRC 세 개를 모두 검사한다.
+
+    원본·결과·패치 CRC 중 하나라도 맞지 않으면 ValueError. 틀린 원본에 적용해
+    그럴듯한 파일을 만들어 내지 않는다.
+    """
     if patch[:4] != b"BPS1":
         raise ValueError("BPS 매직 불일치")
-
+    if len(patch) < 4 + 3 + 12:
+        raise ValueError("BPS 패치가 너무 짧음")
+    want_src, want_dst, want_patch = struct.unpack("<III", patch[-12:])
+    if zlib.crc32(patch[:-4]) & 0xFFFFFFFF != want_patch:
+        raise ValueError("BPS 패치 CRC 불일치 — 패치 파일이 손상됨")
     pos = 4
-    # 원본 크기 읽기
-    orig_size, pos = _bps_decode_num(patch, pos)
-    # 수정본 크기 읽기
-    mod_size, pos = _bps_decode_num(patch, pos)
-    # 메타데이터 건너뛰기
+    src_size, pos = _bps_decode_num(patch, pos)
+    dst_size, pos = _bps_decode_num(patch, pos)
     meta_size, pos = _bps_decode_num(patch, pos)
     pos += meta_size
-
-    mod = bytearray(mod_size)
-    out_offset = 0
-    orig_offset = 0
-
-    while pos < len(patch) - 12:  # 마지막 12바이트 = 체크섬 3개
-        action = patch[pos]
-        pos += 1
-        length, pos = _bps_decode_num(patch, pos)
-
-        if action == 0:  # SourceRead
-            mod[out_offset:out_offset + length] = orig[orig_offset:orig_offset + length]
-            orig_offset += length
-            out_offset += length
-        elif action == 1:  # SourceCopy (XOR)
-            for j in range(length):
-                mod[out_offset + j] = orig[orig_offset + j] ^ patch[pos]
-                pos += 1
-            orig_offset += length
-            out_offset += length
-        elif action == 2:  # TargetRead
-            mod[out_offset:out_offset + length] = patch[pos:pos + length]
+    if len(orig) != src_size or zlib.crc32(orig) & 0xFFFFFFFF != want_src:
+        raise ValueError(f"BPS 원본 불일치 — 크기 {len(orig)} (기대 {src_size}), "
+                         f"CRC32 {zlib.crc32(orig) & 0xFFFFFFFF:08x} (기대 {want_src:08x})")
+    out = bytearray(dst_size)
+    o = src_rel = dst_rel = 0
+    end = len(patch) - 12
+    while pos < end:
+        cmd, pos = _bps_decode_num(patch, pos)
+        length, action = (cmd >> 2) + 1, cmd & 3
+        if o + length > dst_size:
+            raise ValueError("BPS 명령이 결과 크기를 넘음")
+        if action == 0:  # SourceRead: 같은 출력 위치의 원본
+            if o + length > src_size:
+                raise ValueError("BPS SourceRead가 원본 밖을 읽음")
+            out[o:o + length] = orig[o:o + length]
+        elif action == 1:  # TargetRead: 패치 안의 리터럴
+            out[o:o + length] = patch[pos:pos + length]
             pos += length
-            out_offset += length
-
-    return bytes(mod)
+        else:
+            delta, pos = _bps_decode_num(patch, pos)
+            delta = -(delta >> 1) if delta & 1 else delta >> 1
+            if action == 2:  # SourceCopy
+                src_rel += delta
+                if src_rel < 0 or src_rel + length > src_size:
+                    raise ValueError("BPS SourceCopy가 원본 밖을 읽음")
+                out[o:o + length] = orig[src_rel:src_rel + length]
+                src_rel += length
+            else:  # TargetCopy: 겹칠 수 있으므로 바이트 단위
+                dst_rel += delta
+                if dst_rel < 0 or dst_rel >= o:
+                    raise ValueError("BPS TargetCopy가 아직 쓰지 않은 위치를 읽음")
+                for k in range(length):
+                    out[o + k] = out[dst_rel + k]
+                dst_rel += length
+        o += length
+    if o != dst_size:
+        raise ValueError(f"BPS 결과 크기 불일치 — {o} (기대 {dst_size})")
+    if zlib.crc32(out) & 0xFFFFFFFF != want_dst:
+        raise ValueError("BPS 결과 CRC 불일치")
+    return bytes(out)
 
 
 def _apply_ips(orig: bytes, patch: bytes) -> bytes:
@@ -1277,17 +1266,18 @@ def _apply_ips(orig: bytes, patch: bytes) -> bytes:
 
 
 def _bps_decode_num(data: bytes, pos: int) -> tuple[int, int]:
-    """BPS 가변 길이 정수 디코딩"""
-    result = 0
-    shift = 0
-    while pos < len(data):
-        b = data[pos]
+    """BPS 가변 길이 정수 디코딩(_bps_encode_num의 역)."""
+    result, shift = 0, 1
+    while True:
+        if pos >= len(data):
+            raise ValueError("BPS 정수가 패치 끝을 넘음")
+        x = data[pos]
         pos += 1
-        result |= (b & 0x7F) << shift
-        if not (b & 0x80):
-            break
-        shift += 7
-    return result, pos
+        result += (x & 0x7F) * shift
+        if x & 0x80:
+            return result, pos
+        shift <<= 7
+        result += shift
 
 
 # ── SNES 체크섬 재계산 ──────────────────────────────────────────────────────
